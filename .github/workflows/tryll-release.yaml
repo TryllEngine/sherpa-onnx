@@ -1,0 +1,170 @@
+name: tryll-release
+
+# Builds Windows x64 packages and uploads them as GitHub Release assets.
+# Consumed by tryll-mono/tryll/cmake/TryllSherpaOnnx.cmake.
+#
+# Upstream is eSpeak-free since v2.0.0 (k2-fsa/sherpa-onnx#4055), so no
+# special CMake flag is needed. The license gate below still checks that
+# no eSpeak code gets back into the packaged DLLs.
+#
+# Package names are derived from the git tag (e.g. v2.0.3-tryll.1):
+#   sherpa-onnx-<tag>-win-x64-shared-MD-Release.tar.bz2
+#   sherpa-onnx-<tag>-win-x64-cuda.tar.bz2
+
+on:
+  push:
+    tags:
+      - 'v*-tryll.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tryll-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: win-x64 ${{ matrix.pkg }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: cpu
+            suffix: shared-MD-Release
+          - pkg: cuda
+            suffix: cuda
+            # onnxruntime-gpu 1.17.1 = CUDA 11.8 + cuDNN 8. Kept from our
+            # v1.13.2 fork so GPU support (Pascal/Volta and newer) does not
+            # change. Upstream v2.0.3 defaults to 1.28.2 CUDA 12 / cuDNN 9.
+            #
+            # Source is NuGet, not github.com/microsoft/onnxruntime releases:
+            # that repo returns 404 since ~2026-11-18. The NuGet package has
+            # the same DLLs/libs/headers. Hash = NuGet catalog packageHash.
+            onnxruntime_version: "1.17.1"
+            onnxruntime_nupkg_sha512: "f3eb5c29992e3a4fb7d2883711be485cf8ec776c8f45fb324b907f5a9f5322f1f4919bd193ef2ffefa109de9639ca8d6f151e9cea6cdea075733da54788de35f"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure CMake (CPU)
+        if: matrix.pkg == 'cpu'
+        shell: bash
+        run: |
+          mkdir build
+          cd build
+          cmake \
+            -A x64 \
+            -D CMAKE_BUILD_TYPE=Release \
+            -D BUILD_SHARED_LIBS=ON \
+            -D SHERPA_ONNX_ENABLE_TTS=ON \
+            -D SHERPA_ONNX_USE_STATIC_CRT=OFF \
+            -D SHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+            -D CMAKE_INSTALL_PREFIX=./install \
+            ..
+
+      - name: Configure CMake (CUDA)
+        if: matrix.pkg == 'cuda'
+        shell: bash
+        run: |
+          onnxruntime_version=${{ matrix.onnxruntime_version }}
+          nupkg=microsoft.ml.onnxruntime.gpu.windows.$onnxruntime_version.nupkg
+          curl -fSL -o $nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/$onnxruntime_version/$nupkg
+          echo "${{ matrix.onnxruntime_nupkg_sha512 }}  $nupkg" | sha512sum -c -
+
+          # Dir name must start with "onnxruntime-": the license gate skips it.
+          ort=$PWD/onnxruntime-gpu-$onnxruntime_version
+          unzip -q $nupkg -d $ort
+          ls -lh $ort/runtimes/win-x64/native
+
+          export SHERPA_ONNXRUNTIME_LIB_DIR=$ort/runtimes/win-x64/native
+          export SHERPA_ONNXRUNTIME_INCLUDE_DIR=$ort/buildTransitive/native/include
+
+          mkdir build
+          cd build
+          cmake \
+            -A x64 \
+            -D CMAKE_BUILD_TYPE=Release \
+            -D BUILD_SHARED_LIBS=ON \
+            -D SHERPA_ONNX_ENABLE_TTS=ON \
+            -D SHERPA_ONNX_ENABLE_GPU=ON \
+            -D SHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+            -D CMAKE_INSTALL_PREFIX=./install \
+            ..
+
+      - name: Build
+        shell: bash
+        run: |
+          cd build
+          cmake --build . --config Release -- -m:2
+          cmake --build . --config Release --target install -- -m:2
+
+      - name: Package
+        shell: bash
+        run: |
+          # For workflow_dispatch test runs GITHUB_REF_NAME is the branch name;
+          # the package is still built and scanned, just not release-named.
+          tag=${GITHUB_REF_NAME//\//-}
+          dst=sherpa-onnx-${tag}-win-x64-${{ matrix.suffix }}
+
+          mkdir $dst
+          cp -a build/install/bin $dst/
+          cp -a build/install/lib $dst/
+          cp -a build/install/include $dst/
+
+          rm -rf $dst/lib/pkgconfig
+          rm -f $dst/lib/cargs.dll $dst/lib/cargs.lib $dst/include/cargs.h
+
+          ls -lh $dst/lib/
+          tar cjvf ${dst}.tar.bz2 $dst
+
+      - name: eSpeak license gate
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import glob
+          import sys
+
+          markers = [b"espeak_Initialize", b"espeak_TextToPhonemes", b"espeak-ng-data"]
+          # DLLs only: the demo exes' --help text mentions espeak-ng-data as a
+          # plain string, and only the DLLs are redistributed by tryll.
+          files = sorted(glob.glob("sherpa-onnx-*/**/*.dll", recursive=True))
+          # Do not scan the downloaded onnxruntime SDK dir, only the package.
+          files = [f for f in files if not f.startswith("onnxruntime-")]
+          if not files:
+              sys.exit("FAIL: no packaged DLL/EXE files found to scan")
+
+          bad = False
+          for path in files:
+              with open(path, "rb") as f:
+                  data = f.read()
+              for m in markers:
+                  if m in data:
+                      print(f"HIT {m.decode()} in {path}")
+                      bad = True
+              print(f"scanned {path}")
+
+          if bad:
+              sys.exit("FAIL: eSpeak markers found in packaged binaries")
+          print("PASS: package is espeak-free")
+          EOF
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sherpa-onnx-win-x64-${{ matrix.suffix }}
+          path: sherpa-onnx-*-win-x64-*.tar.bz2
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: svenstaro/upload-release-action@v2
+        with:
+          file_glob: true
+          overwrite: true
+          file: sherpa-onnx-*-win-x64-*.tar.bz2
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
