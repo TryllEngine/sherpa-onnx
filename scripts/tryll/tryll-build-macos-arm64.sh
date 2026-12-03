@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Tryll fork: build the macOS arm64 release package by hand.
+#
+# Same steps as the build-macos-arm64 job in .github/workflows/tryll-release.yaml.
+# Use it when GitHub has no hosted macOS runner for the release tag.
+# Steps for people and agents: scripts/tryll/README-macos.md.
+#
+# Usage (from the repo root, on an Apple Silicon Mac):
+#   scripts/tryll/tryll-build-macos-arm64.sh v2.0.3-tryll.2
+#
+# Output, in the repo root:
+#   sherpa-onnx-<tag>-osx-arm64-shared.tar.bz2
+#   sherpa-onnx-<tag>-osx-arm64-shared.tar.bz2.sha256
+
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0 <tag>" >&2; exit 1; }
+set -euo pipefail
+
+# Note: no `grep -q` after a pipe below. With pipefail, grep -q exits early and
+# the writer's SIGPIPE (141) would read as "no match".
+
+TRYLL_TAG="${1:?usage: $0 <release tag, e.g. v2.0.3-tryll.2>}"
+ORT_LIB=libonnxruntime.1.24.4.dylib
+MIN_OS="14.0"
+MARKERS="espeak_Initialize|espeak_TextToPhonemes|espeak-ng-data"
+ORT_NUPKG_SHA512=f5dd415dfcafcb3a7461f10a08f0337ea22c1ba8f8af81316daabf7496075add181aecb0de3cabebebdb9f5da3afbe507480aaf34b76e1189409088ccc5c2eac
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+err() { echo "ERROR: $*" >&2; exit 1; }
+
+# Build like a clean CI runner: no local compiler or CMake overrides.
+unset CC CXX CFLAGS CXXFLAGS LDFLAGS CPATH LIBRARY_PATH CMAKE_GENERATOR \
+  CMAKE_PREFIX_PATH CMAKE_TOOLCHAIN_FILE CMAKE_ARGS
+sw_vers
+xcrun clang --version | head -n1 || true
+cmake --version | head -n1 || true
+
+# --- Preconditions ----------------------------------------------------------
+
+[ "$(uname -s)" = Darwin ] || err "run this on macOS"
+[ "$(uname -m)" = arm64 ] || err "run this on an Apple Silicon (arm64) Mac"
+command -v cmake >/dev/null || err "cmake not found (brew install cmake)"
+xcrun --find clang >/dev/null 2>&1 || err "Xcode command line tools not found (xcode-select --install)"
+
+git rev-parse -q --verify "refs/tags/$TRYLL_TAG" >/dev/null \
+  || err "tag $TRYLL_TAG not found; run: git fetch origin --tags"
+
+# The package must be built from the tag's sources. Only this folder may differ.
+if ! git diff --quiet "$TRYLL_TAG" HEAD -- . ':(exclude)scripts/tryll'; then
+  git diff --stat "$TRYLL_TAG" HEAD -- . ':(exclude)scripts/tryll' >&2
+  err "sources differ from $TRYLL_TAG (see above); check out branch tryll/v2.0.3 at the tag's sources"
+fi
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  git status --short >&2
+  err "working tree has uncommitted changes"
+fi
+
+work="$root/build-tryll-macos"   # git ignores build-*
+rm -rf "$work"
+mkdir -p "$work"
+
+# --- ONNX Runtime 1.24.4 (Microsoft, NuGet; minos 14.0) ---------------------
+
+echo "== Fetch ONNX Runtime 1.24.4 (NuGet)"
+nupkg="$work/microsoft.ml.onnxruntime.1.24.4.nupkg"
+curl -fSL -o "$nupkg" "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.4/microsoft.ml.onnxruntime.1.24.4.nupkg"
+echo "$ORT_NUPKG_SHA512  $nupkg" | shasum -a 512 -c -
+
+pkg="$work/ort-nuget-1.24.4"
+unzip -q "$nupkg" -d "$pkg"
+ort="$work/ort-1.24.4"
+mkdir -p "$ort/lib" "$ort/include"
+cp "$pkg/runtimes/osx-arm64/native/libonnxruntime.dylib" "$ort/lib/libonnxruntime.dylib"
+cp "$pkg/runtimes/osx-arm64/native/libonnxruntime.dylib" "$ort/lib/$ORT_LIB"
+cp -R "$pkg/build/native/include/." "$ort/include/"
+cp .github/tryll/ort-1.24.4-include/coreml_provider_factory.h "$ort/include/"
+otool -D "$ort/lib/$ORT_LIB"
+
+export SHERPA_ONNXRUNTIME_LIB_DIR="$ort/lib"
+export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$ort/include"
+
+# --- Configure, build, install ----------------------------------------------
+
+build="$work/build"
+echo "== Configure"
+cmake -S . -B "$build" \
+  -D CMAKE_BUILD_TYPE=Release \
+  -D CMAKE_OSX_ARCHITECTURES=arm64 \
+  -D CMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+  -D CMAKE_INSTALL_PREFIX="$build/install" \
+  -D BUILD_SHARED_LIBS=ON \
+  -D SHERPA_ONNX_ENABLE_TTS=ON \
+  -D SHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+  -D SHERPA_ONNX_ENABLE_BINARY=OFF \
+  -D SHERPA_ONNX_ENABLE_PYTHON=OFF \
+  -D SHERPA_ONNX_ENABLE_TESTS=OFF \
+  -D SHERPA_ONNX_ENABLE_CHECK=OFF \
+  -D SHERPA_ONNX_ENABLE_WEBSOCKET=OFF \
+  -D SHERPA_ONNX_ENABLE_JNI=OFF \
+  -D SHERPA_ONNX_ENABLE_GPU=OFF \
+  -D SHERPA_ONNX_ENABLE_C_API=ON \
+  -D SHERPA_ONNX_BUILD_C_API_EXAMPLES=OFF
+
+echo "== Build and install"
+cmake --build "$build" --config Release -j "$(sysctl -n hw.ncpu)"
+cmake --install "$build" --config Release
+
+lib="$build/install/lib"
+
+# --- Licence gate -----------------------------------------------------------
+
+echo "== Licence gate (no eSpeak / piper code in any dylib)"
+shopt -s nullglob
+libs=("$lib"/*.dylib)
+[ ${#libs[@]} -gt 0 ] || err "no *.dylib under $lib"
+fail=0
+for f in "${libs[@]}"; do
+  [ -L "$f" ] && continue
+  echo "scan $f"
+  if strings -a "$f" | grep -E "$MARKERS" >/dev/null; then
+    echo "GPL eSpeak/piper marker found in $f:" >&2
+    strings -a "$f" | grep -E "$MARKERS" | head -n 20 >&2 || true
+    fail=1
+  fi
+done
+[ $fail -eq 0 ] || err "licence gate failed"
+
+# --- Check dylibs: arch, min OS, install names, rpath -----------------------
+
+echo "== Check dylibs"
+c="$lib/libsherpa-onnx-c-api.dylib"
+o="$lib/$ORT_LIB"
+for f in "$c" "$o"; do
+  { [ -f "$f" ] && [ ! -L "$f" ]; } || err "$f is missing or a symlink"
+done
+
+# Reads all of otool's output (no early exit), so otool never gets SIGPIPE.
+minos() {
+  otool -l "$1" | awk '
+    /LC_BUILD_VERSION/ {b=1}
+    b && $1=="minos" && !d {print $2; d=1}
+    /LC_VERSION_MIN_MACOSX/ {v=1}
+    v && $1=="version" && !d {print $2; d=1}'
+}
+for f in "$c" "$o"; do
+  archs="$(lipo -archs "$f")"
+  [ "$archs" = arm64 ] || err "$f archs '$archs' (want arm64 only)"
+  m="$(minos "$f")"
+  [ -n "$m" ] || err "$f has no minos / LC_VERSION_MIN_MACOSX"
+  [ "$(printf '%s\n%s\n' "$m" "$MIN_OS" | sort -V | tail -n1)" = "$MIN_OS" ] \
+    || err "$f minos $m is above $MIN_OS"
+  echo "$f: archs=$archs minos=$m id=$(otool -D "$f" | tail -n1)"
+done
+
+self_id="$(otool -D "$c" | tail -n1)"
+otool -L "$c"
+bad=0
+while read -r dep _; do
+  case "$dep" in
+    "$self_id"|/usr/lib/*|/System/*) ;;
+    "@rpath/$ORT_LIB") ;;
+    *) echo "unexpected dependency of $c: $dep" >&2; bad=1 ;;
+  esac
+done < <(otool -L "$c" | tail -n +2)
+[ $bad -eq 0 ] || err "unexpected dependencies"
+otool -L "$c" | grep -F "@rpath/$ORT_LIB" >/dev/null || err "$c does not load @rpath/$ORT_LIB"
+
+if ! otool -l "$c" | grep -A2 LC_RPATH | grep "path @loader_path " >/dev/null; then
+  install_name_tool -add_rpath @loader_path "$c"
+  codesign --force --sign - "$c"
+fi
+otool -l "$c" | grep -A2 LC_RPATH
+
+# --- Package ----------------------------------------------------------------
+
+echo "== Package"
+dst="sherpa-onnx-${TRYLL_TAG}-osx-arm64-shared"
+[ ! -e "$dst.tar.bz2" ] || err "$dst.tar.bz2 already exists; move it away first (never re-upload a pinned asset)"
+rm -rf "$dst" "$dst.tar.bz2.sha256"
+mkdir -p "$dst/lib" "$dst/include" "$dst/licenses"
+cp "$c" "$dst/lib/"
+cp "$o" "$dst/lib/"
+cp -R "$build/install/include/sherpa-onnx" "$dst/include/"
+test -f "$dst/include/sherpa-onnx/c-api/c-api.h"
+cp LICENSE "$dst/LICENSE"
+cp "$pkg/LICENSE" "$dst/licenses/onnxruntime-LICENSE"
+if [ -f "$pkg/ThirdPartyNotices.txt" ]; then
+  cp "$pkg/ThirdPartyNotices.txt" "$dst/licenses/onnxruntime-ThirdPartyNotices.txt"
+fi
+
+# No macOS ._* files, xattrs or local user names in the tarball.
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
+  --uname root --gname wheel -cjf "$dst.tar.bz2" "$dst"
+rm -rf "$dst"
+shasum -a 256 "$dst.tar.bz2" | tee "$dst.tar.bz2.sha256"
+
+echo
+echo "DONE: $root/$dst.tar.bz2"
+echo "Next: upload it to release $TRYLL_TAG (scripts/tryll/README-macos.md, step 4)."
