@@ -7,9 +7,10 @@ name: tryll-release
 # special CMake flag is needed. The licence gates below still check that no
 # eSpeak code gets back into the packaged libraries.
 #
-# ONNX Runtime is pinned to 1.24.4 on this branch (cmake/onnxruntime-win-x64.cmake,
-# cmake/onnxruntime-osx-arm64.cmake), not upstream's 1.28.2: tryll-mono runs
-# one process-wide ORT 1.24.4, and Sherpa must not need a newer API version.
+# ONNX Runtime is pinned to 1.24.4 on this branch, not upstream's 1.28.2:
+# tryll-mono runs one process-wide ORT 1.24.4, and Sherpa must not need a
+# newer API version. Windows CPU: cmake/onnxruntime-win-x64.cmake. macOS:
+# Microsoft's NuGet build (see the macOS job; minos 14.0).
 #
 # Package names are derived from the git tag (e.g. v2.0.3-tryll.1):
 #   sherpa-onnx-<tag>-win-x64-shared-MD-Release.tar.bz2
@@ -85,7 +86,7 @@ jobs:
           curl -fSL -o $nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/$onnxruntime_version/$nupkg
           echo "${{ matrix.onnxruntime_nupkg_sha512 }}  $nupkg" | sha512sum -c -
 
-          # Dir name must start with "onnxruntime-": the license gate skips it.
+          # Outside the sherpa-onnx-* package dirs, so the license gate never scans it.
           ort=$PWD/onnxruntime-gpu-$onnxruntime_version
           unzip -q $nupkg -d $ort
           ls -lh $ort/runtimes/win-x64/native
@@ -141,9 +142,8 @@ jobs:
           markers = [b"espeak_Initialize", b"espeak_TextToPhonemes", b"espeak-ng-data"]
           # DLLs only: the demo exes' --help text mentions espeak-ng-data as a
           # plain string, and only the DLLs are redistributed by tryll.
+          # Only the package dirs: the downloaded onnxruntime SDK is not scanned.
           files = sorted(glob.glob("sherpa-onnx-*/**/*.dll", recursive=True))
-          # Do not scan the downloaded onnxruntime SDK dir, only the package.
-          files = [f for f in files if not f.startswith("onnxruntime-")]
           if not files:
               sys.exit("FAIL: no packaged DLL/EXE files found to scan")
 
@@ -198,6 +198,41 @@ jobs:
           exit 1
 
       - uses: actions/checkout@v4
+
+      # Microsoft's ONNX Runtime 1.24.4 build from NuGet (minos 14.0). Not
+      # cmake/onnxruntime-osx-arm64.cmake's csukuangfj zip: that dylib is built
+      # for macOS 15.5 and fails the MIN_OS check below. github.com/microsoft/
+      # onnxruntime release downloads return 404 since ~2026-11-18.
+      # The nupkg has no coreml_provider_factory.h; the 1.24.4 copy is vendored
+      # in .github/tryll/ort-1.24.4-include/ (keeps the CoreML provider built,
+      # as in v1.13.2-tryll.2).
+      - name: Fetch ONNX Runtime 1.24.4 (NuGet)
+        shell: bash
+        env:
+          ORT_NUPKG_SHA512: f5dd415dfcafcb3a7461f10a08f0337ea22c1ba8f8af81316daabf7496075add181aecb0de3cabebebdb9f5da3afbe507480aaf34b76e1189409088ccc5c2eac
+        run: |
+          set -euo pipefail
+          nupkg=microsoft.ml.onnxruntime.1.24.4.nupkg
+          curl -fSL -o "$nupkg" "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.4/$nupkg"
+          echo "$ORT_NUPKG_SHA512  $nupkg" | shasum -a 512 -c -
+
+          pkg="$PWD/ort-nuget-1.24.4"
+          unzip -q "$nupkg" -d "$pkg"
+          ort="$PWD/ort-1.24.4"
+          mkdir -p "$ort/lib" "$ort/include"
+          # cmake/onnxruntime.cmake loads libonnxruntime.dylib and installs every
+          # libonnxruntime*; the dylib's install name is the versioned one.
+          cp "$pkg/runtimes/osx-arm64/native/libonnxruntime.dylib" "$ort/lib/libonnxruntime.dylib"
+          cp "$pkg/runtimes/osx-arm64/native/libonnxruntime.dylib" "$ort/lib/$ORT_LIB"
+          cp -R "$pkg/build/native/include/." "$ort/include/"
+          cp .github/tryll/ort-1.24.4-include/coreml_provider_factory.h "$ort/include/"
+          otool -D "$ort/lib/$ORT_LIB"
+
+          {
+            echo "SHERPA_ONNXRUNTIME_LIB_DIR=$ort/lib"
+            echo "SHERPA_ONNXRUNTIME_INCLUDE_DIR=$ort/include"
+            echo "ORT_PKG_DIR=$pkg"
+          } >> "$GITHUB_ENV"
 
       - name: Configure
         shell: bash
@@ -316,14 +351,13 @@ jobs:
           test -f "$dst/include/sherpa-onnx/c-api/c-api.h"
           cp LICENSE "$dst/LICENSE"
 
-          ort_lic="$(find build/_deps -maxdepth 3 -path '*onnxruntime*' -name LICENSE -print -quit)"
-          ort_tpn="$(find build/_deps -maxdepth 3 -path '*onnxruntime*' -name ThirdPartyNotices.txt -print -quit)"
-          if [ -z "$ort_lic" ]; then
-            echo "::error::ONNX Runtime LICENSE not found under build/_deps"; exit 1
+          # Licence files of the NuGet ONNX Runtime package (step above).
+          if [ ! -f "$ORT_PKG_DIR/LICENSE" ]; then
+            echo "::error::ONNX Runtime LICENSE not found in $ORT_PKG_DIR"; exit 1
           fi
-          cp "$ort_lic" "$dst/licenses/onnxruntime-LICENSE"
-          if [ -n "$ort_tpn" ]; then
-            cp "$ort_tpn" "$dst/licenses/onnxruntime-ThirdPartyNotices.txt"
+          cp "$ORT_PKG_DIR/LICENSE" "$dst/licenses/onnxruntime-LICENSE"
+          if [ -f "$ORT_PKG_DIR/ThirdPartyNotices.txt" ]; then
+            cp "$ORT_PKG_DIR/ThirdPartyNotices.txt" "$dst/licenses/onnxruntime-ThirdPartyNotices.txt"
           fi
 
           tar cjf "$dst.tar.bz2" "$dst"

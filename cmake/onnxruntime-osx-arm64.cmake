@@ -12,6 +12,8 @@ if(NOT BUILD_SHARED_LIBS)
   message(FATAL_ERROR "This file is for building shared libraries. BUILD_SHARED_LIBS: ${BUILD_SHARED_LIBS}")
 endif()
 
+# Tryll fork: pinned to 1.24.4 to match tryll-mono. This csukuangfj build needs
+# macOS 15.5; the fork release CI uses Microsoft's NuGet 1.24.4 (macOS 14) instead.
 set(onnxruntime_URL  "https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.24.4/onnxruntime-osx-arm64-1.24.4.zip")
 set(onnxruntime_HASH "SHA256=3da55ad83313a27dec5b591c8fc8fbbdda1aaf74a099d01c53134b560183e8c0")
 
