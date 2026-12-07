@@ -6,6 +6,27 @@ a hosted Mac runner ("capacity constraints"; three attempts on 2026-12-03). Both
 releases have their Windows packages. The macOS package is missing.
 
 The script does the same steps as the CI job. If any check fails, it stops.
+Use the script exactly as written: do not copy its steps into another folder.
+It also checks what a hand build can get wrong:
+- the sherpa library may only have the `@loader_path` rpath;
+- it may not contain local paths such as `/Users/<you>/...` (the script maps
+  the checkout path away with `-ffile-prefix-map`);
+- the tarball may not contain macOS `._*` files.
+
+## Status (2026-12-07): rebuild needed
+
+The first hand-built asset in `v2.0.3-tryll.2` (sha256 `f5de9d88...`) was not
+made with this script. It has an rpath to an agent temp folder, the builder's
+`/Users/<name>/...` source paths, and `._*` files. Nothing pins it yet, so
+replace it: delete it from the release (step 0), then do steps 1-5.
+
+0. Delete the old asset (once):
+
+   ```bash
+   gh release delete-asset v2.0.3-tryll.2 \
+     sherpa-onnx-v2.0.3-tryll.2-osx-arm64-shared.tar.bz2 \
+     --repo TryllEngine/sherpa-onnx --yes
+   ```
 
 ## What you need
 
@@ -19,8 +40,8 @@ The script does the same steps as the CI job. If any check fails, it stops.
 1. Get the sources.
 
    ```bash
-   git clone https://github.com/TryllEngine/sherpa-onnx.git
-   cd sherpa-onnx
+   git clone https://github.com/TryllEngine/sherpa-onnx.git ~/sherpa-onnx-tryll
+   cd ~/sherpa-onnx-tryll
    git fetch origin --tags
    git checkout tryll/v2.0.3
    ```

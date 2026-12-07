@@ -29,6 +29,8 @@ cd "$root"
 
 err() { echo "ERROR: $*" >&2; exit 1; }
 
+case "$root" in *" "*) err "checkout path has a space ($root); clone to a path without spaces";; esac
+
 # Build like a clean CI runner: no local compiler or CMake overrides.
 unset CC CXX CFLAGS CXXFLAGS LDFLAGS CPATH LIBRARY_PATH CMAKE_GENERATOR \
   CMAKE_PREFIX_PATH CMAKE_TOOLCHAIN_FILE CMAKE_ARGS
@@ -83,8 +85,13 @@ export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$ort/include"
 # --- Configure, build, install ----------------------------------------------
 
 build="$work/build"
+# Log messages embed __FILE__. Map the checkout path (sources, _deps, build
+# dir: all inside it) to a neutral prefix so no local user path is shipped.
+prefix_map="-ffile-prefix-map=$root=/sherpa-onnx"
 echo "== Configure"
 cmake -S . -B "$build" \
+  -D CMAKE_C_FLAGS="$prefix_map" \
+  -D CMAKE_CXX_FLAGS="$prefix_map" \
   -D CMAKE_BUILD_TYPE=Release \
   -D CMAKE_OSX_ARCHITECTURES=arm64 \
   -D CMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
@@ -172,6 +179,17 @@ if ! otool -l "$c" | grep -A2 LC_RPATH | grep "path @loader_path " >/dev/null; t
 fi
 otool -l "$c" | grep -A2 LC_RPATH
 
+# The only rpath allowed is @loader_path (no build-machine folders).
+rpaths="$(otool -l "$c" | awk '/LC_RPATH/{r=1} r && $1=="path"{print $2; r=0}')"
+[ "$rpaths" = "@loader_path" ] || err "$c rpaths must be only @loader_path, got: $(echo $rpaths)"
+
+# No local paths in the shipped sherpa library (user name, checkout, temp dirs).
+leaks="$(strings -a "$c" | grep -F -e "$root" -e "$HOME" -e "/private/tmp/" -e "/Users/" || true)"
+if [ -n "$leaks" ]; then
+  echo "$leaks" | head -n 20 >&2
+  err "$c contains local paths (see above)"
+fi
+
 # --- Package ----------------------------------------------------------------
 
 echo "== Package"
@@ -193,6 +211,9 @@ fi
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 \
   --uname root --gname wheel -cjf "$dst.tar.bz2" "$dst"
 rm -rf "$dst"
+if tar tjf "$dst.tar.bz2" | grep -E '(^|/)\._' >/dev/null; then
+  err "$dst.tar.bz2 contains macOS ._* files"
+fi
 shasum -a 256 "$dst.tar.bz2" | tee "$dst.tar.bz2.sha256"
 
 echo
