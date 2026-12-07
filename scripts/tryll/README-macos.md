@@ -13,14 +13,18 @@ It also checks what a hand build can get wrong:
   the checkout path away with `-ffile-prefix-map`);
 - the tarball may not contain macOS `._*` files.
 
-## Status (2026-12-07): rebuild needed
+## Status (2026-12-07): done
 
-The first hand-built asset in `v2.0.3-tryll.2` (sha256 `f5de9d88...`) was not
-made with this script. It has an rpath to an agent temp folder, the builder's
-`/Users/<name>/...` source paths, and `._*` files. Nothing pins it yet, so
-replace it: delete it from the release (step 0), then do steps 1-5.
+`v2.0.3-tryll.2` has its macOS asset (sha256
+`f4015ce9d4698a3810104a78c59e26caa5dca70b03fea1fc0805090b79587da7`), built with this
+script and pinned in tryll-mono. Never replace it now: a rebuild needs a new tag.
 
-0. Delete the old asset (once):
+The first hand-built asset (sha256 `f5de9d88...`) was not made with this script.
+It had an rpath to an agent temp folder, the builder's `/Users/<name>/...` source
+paths and `._*` files; it was deleted before anything pinned it, with step 0
+below. Use step 0 only for an asset that nothing pins yet.
+
+0. Delete a bad asset that nothing pins yet:
 
    ```bash
    gh release delete-asset v2.0.3-tryll.2 \
