@@ -7,9 +7,11 @@ name: tryll-release
 # special CMake flag is needed. The licence gates below still check that no
 # eSpeak code gets back into the packaged libraries.
 #
-# ONNX Runtime is 1.32.0, upstream's own default: tryll-mono runs one
-# process-wide ORT and pins the same version. Windows CPU:
-# cmake/onnxruntime-win-x64.cmake. macOS: Microsoft's GitHub release (minos 14.0).
+# ONNX Runtime: tryll-mono runs one process-wide ORT and pins the same version
+# per platform. Windows CPU is 1.24.4 (cmake/onnxruntime-win-x64.cmake), the
+# last version with fast u8 x u8 matrix multiplication on VNNI CPUs: 1.25.0 and
+# later are over 2x slower there (microsoft/onnxruntime#34035, #34809).
+# macOS is 1.32.0, Microsoft's GitHub release (minos 14.0).
 #
 # Package names are derived from the git tag (e.g. v2.0.4-tryll.1):
 #   sherpa-onnx-<tag>-win-x64-shared-MD-Release.tar.bz2
@@ -36,23 +38,23 @@ jobs:
   build:
     name: win-x64 ${{ matrix.pkg }}
     runs-on: windows-2022
+    # v2.0.4-tryll.2 is a Windows CPU release only: the cuda leg's package is
+    # rejected by tryll-mono, and macOS stays on the v2.0.4-tryll.1 package.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - pkg: cpu
-            suffix: shared-MD-Release
-          - pkg: cuda
-            suffix: cuda
-            # onnxruntime-gpu 1.17.1 = CUDA 11.8 + cuDNN 8, as in our v1.13.2
-            # fork. tryll-mono rejects this package (ORT 1.17 cannot share a
-            # process with ORT 1.32.0); it is kept for other consumers.
-            #
-            # Source is NuGet, not github.com/microsoft/onnxruntime releases:
-            # that repo returns 404 since ~2026-11-18. The NuGet package has
-            # the same DLLs/libs/headers. Hash = NuGet catalog packageHash.
-            onnxruntime_version: "1.17.1"
-            onnxruntime_nupkg_sha512: "f3eb5c29992e3a4fb7d2883711be485cf8ec776c8f45fb324b907f5a9f5322f1f4919bd193ef2ffefa109de9639ca8d6f151e9cea6cdea075733da54788de35f"
+        pkg: ${{ fromJSON(github.ref_name == 'v2.0.4-tryll.2' && '["cpu"]' || '["cpu","cuda"]') }}
+    env:
+      SUFFIX: ${{ matrix.pkg == 'cpu' && 'shared-MD-Release' || 'cuda' }}
+      # cuda leg: onnxruntime-gpu 1.17.1 = CUDA 11.8 + cuDNN 8, as in our v1.13.2
+      # fork. tryll-mono rejects this package (ORT 1.17 cannot share a process
+      # with ORT 1.24.4); it is kept for other consumers.
+      #
+      # Source is NuGet, not github.com/microsoft/onnxruntime releases: that
+      # repo returns 404 since ~2026-11-18. The NuGet package has the same
+      # DLLs/libs/headers. Hash = NuGet catalog packageHash.
+      CUDA_ORT_VERSION: "1.17.1"
+      CUDA_ORT_NUPKG_SHA512: "f3eb5c29992e3a4fb7d2883711be485cf8ec776c8f45fb324b907f5a9f5322f1f4919bd193ef2ffefa109de9639ca8d6f151e9cea6cdea075733da54788de35f"
 
     steps:
       - uses: actions/checkout@v4
@@ -80,10 +82,10 @@ jobs:
         if: matrix.pkg == 'cuda'
         shell: bash
         run: |
-          onnxruntime_version=${{ matrix.onnxruntime_version }}
+          onnxruntime_version=$CUDA_ORT_VERSION
           nupkg=microsoft.ml.onnxruntime.gpu.windows.$onnxruntime_version.nupkg
           curl -fSL -o $nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/$onnxruntime_version/$nupkg
-          echo "${{ matrix.onnxruntime_nupkg_sha512 }}  $nupkg" | sha512sum -c -
+          echo "$CUDA_ORT_NUPKG_SHA512  $nupkg" | sha512sum -c -
 
           # Outside the sherpa-onnx-* package dirs, so the license gate never scans it.
           ort=$PWD/onnxruntime-gpu-$onnxruntime_version
@@ -118,7 +120,7 @@ jobs:
           # For workflow_dispatch test runs GITHUB_REF_NAME is the branch name;
           # the package is still built and scanned, just not release-named.
           tag=${GITHUB_REF_NAME//\//-}
-          dst=sherpa-onnx-${tag}-win-x64-${{ matrix.suffix }}
+          dst=sherpa-onnx-${tag}-win-x64-${{ env.SUFFIX }}
 
           mkdir $dst
           cp -a build/install/bin $dst/
@@ -164,7 +166,7 @@ jobs:
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sherpa-onnx-win-x64-${{ matrix.suffix }}
+          name: sherpa-onnx-win-x64-${{ env.SUFFIX }}
           path: sherpa-onnx-*-win-x64-*.tar.bz2
 
       - name: Release
@@ -178,6 +180,7 @@ jobs:
 
   build-macos-arm64:
     name: osx-arm64 shared
+    if: github.ref_name != 'v2.0.4-tryll.2'
     # macos-15 (Apple Silicon): macos-26 hosted runners were never acquired
     # for v2.0.3-tryll.1 (GitHub capacity). CMAKE_OSX_DEPLOYMENT_TARGET and
     # MIN_OS keep the package at macOS 14.
